@@ -1,227 +1,131 @@
-"""Antigravity (Google AI Pro): the ``/usage`` screen of the official CLI.
+"""Antigravity / Gemini usage via `agy usage --json`.
 
-Google's terms forbid third-party software from using the Antigravity OAuth
-session or its Cloud Code Assist endpoints, so this adapter never touches the
-keyring and never makes an HTTP call. It drives the documented ``agy`` binary
-in a pseudo-terminal, sends the built-in ``/usage`` command, and reads the
-numbers off the screen — no prompt, no model call, no tokens spent.
-
-The plan meters MODEL GROUPS, not models: Gemini Flash and Gemini Pro share
-one pair of windows, Claude and GPT-OSS share another. Each group reports a
-weekly and a five-hour window, already stated as PERCENT REMAINING with a
-countdown rather than a reset time.
+Runs `agy usage --json` directly (no PTY scraping). On headless Linux hosts
+where no desktop D-Bus secret service is running, setting `SSH_CONNECTION=1`
+instructs `agy` to read its file-backed unified OAuth token cleanly.
 """
-import fcntl
+from datetime import datetime
+import json
 import os
-import re
-import select
-import struct
-import subprocess
-import termios
-import time
 from pathlib import Path
+import shutil
+import subprocess
 
-from tarmac.model import (from_windows, iso, make_window, now, scrub, soft,
-                          unknown, window_label)
-from tarmac.providers.creds import which
+from .. import state
+from ..models import Credit, ProviderError, Snapshot, Window, iso, parse_iso
+from ._io import number, shape_error, shape_keys, text
+from .spend import active_grant
 
-try:
-    import pty
-except ImportError:
-    pty = None
-
-# The TUI costs ~15s of wall clock per read and the poller ticks every five
-# minutes. Quota moves in single digits per hour; ten minutes is plenty.
-SCREEN_EVERY_S = 600.0
-SCREEN_TIMEOUT = 45.0
-_SCREEN_LAST: dict[str, tuple[float, list, str]] = {}
-
-_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
-_GROUP = re.compile(r"^([A-Z][A-Z /+-]*(?:AND [A-Z-]+ )?)MODELS\b")
-_ROW = re.compile(r"(Weekly|Five Hour) Limit Remaining")
-_PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
-_REFRESH = re.compile(r"Refreshes in ((?:\d+[dhm]\s*)+)")
-# A window nothing has been drawn from states no reset — there is none.
-_UNTOUCHED = "Quota available"
-# Once a group's weekly limit is spent, its five-hour row prints why that
-# limit "does not currently apply" in place of a bar.
-_DISABLED = "Disabled:"
-_SPAN = re.compile(r"(\d+)([dhm])")
-_ROW_MINUTES = {"weekly": 10080, "five hour": 300}
-# The footnote under the last group: the view has finished painting.
-_PAINTED = b"Within each group"
-_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60}
+source = "antigravity"
+TIMEOUT = 20.0
+# agy uses the 3p bucket family for the shared Claude + GPT allowance.
+QUOTA_GROUPS = {
+    "gemini-weekly": "gemini",
+    "gemini-5h": "gemini",
+    "3p-weekly": "claude_gpt",
+    "3p-5h": "claude_gpt",
+}
 
 
-def group_slug(heading: str) -> str:
-    """'CLAUDE AND GPT ' -> 'claude+gpt'. The group names are the plan's, so
-    a new one appears in the reading without a code change."""
-    return heading.strip().lower().replace(" and ", "+").replace(" ", "+")
+def find_agy() -> str:
+    found = shutil.which("agy")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "agy"
+    if local.is_file():
+        return str(local)
+    raise ProviderError("agy CLI not found")
 
 
-def refresh_seconds(text: str) -> float:
-    return sum(int(n) * _UNIT_SECONDS[u] for n, u in _SPAN.findall(text))
-
-
-def parse_screen(output, now_s: float | None = None) -> list[dict]:
-    """Windows from the ``/usage`` view. The screen repaints, so a later
-    frame of the same window wins."""
-    text = (bytes(output).decode("utf-8", errors="replace")
-            if isinstance(output, (bytes, bytearray)) else output)
-    lines = [_ANSI.sub("", line).strip()
-             for line in text.replace("\r", "\n").splitlines()]
-    base = time.time() if now_s is None else now_s
-    found, group, disabled = {}, None, set()
-    for index, line in enumerate(lines):
-        heading = _GROUP.match(line)
-        if heading:
-            group = group_slug(heading.group(1))
-            continue
-        row = _ROW.search(line)
-        if not row or group is None:
-            continue
-        minutes = _ROW_MINUTES[row.group(1).lower()]
-        percent = countdown = None
-        untouched = off = False
-        # The rows are spaced out by blank lines: bar, then countdown. The
-        # next row or group starts where this one ends, so a row with no bar
-        # of its own never takes the next one's.
-        for candidate in lines[index + 1:index + 7]:
-            if _ROW.search(candidate) or _GROUP.match(candidate):
-                break
-            match = _PERCENT.search(candidate)
-            if percent is None and match:
-                # The bar line carries the decimal; the prose line rounds.
-                percent = float(match.group(1))
-            match = _REFRESH.search(candidate)
-            if countdown is None and match:
-                countdown = match.group(1)
-            untouched = untouched or _UNTOUCHED in candidate
-            off = off or _DISABLED in candidate
-        # A disabled five-hour limit is not a window right now; the spent
-        # weekly one is the group's runway until it resets.
-        if off and minutes == _ROW_MINUTES["five hour"]:
-            disabled.add(group)
-            continue
-        # A frame caught mid-repaint has the bar and not the line under it.
-        if percent is None or not (countdown or untouched):
-            continue
-        label = f"{window_label(minutes)} · {group}"
-        found[label] = {**make_window(
-            label, min(percent, 100.0),
-            iso(base + refresh_seconds(countdown)) if countdown else None),
-            "bucket_id": group, "duration_minutes": minutes,
-            "reset_precision_seconds": 60}
-    for name in disabled:
-        weekly = found.get(f"{window_label(_ROW_MINUTES['weekly'])} · {name}")
-        if weekly:
-            weekly["five_hour_disabled"] = True
-    return list(found.values())
-
-
-def paired(windows: list) -> list:
-    """Only groups that reported BOTH of their windows. A frame caught
-    half-painted drops a bar, and a missing bar reads as a window that does
-    not exist rather than one that was not drawn yet. A spent weekly window
-    whose five-hour row was drawn as disabled is a whole group on its own."""
-    groups = {}
-    for window in windows:
-        groups.setdefault(window["label"].split(" · ")[-1], []).append(window)
-    return [w for rows in groups.values()
-            if len(rows) == 2 or (len(rows) == 1 and rows[0].get("five_hour_disabled"))
-            for w in rows]
-
-
-def read_screen(timeout: float = SCREEN_TIMEOUT, cwd: str | None = None) -> list:
-    """Drive ``agy``'s own ``/usage`` view and read it. Returns [] for
-    anything that does not work; the caller turns that into a reason."""
-    exe = which(os.environ.get("TARMAC_AGY", "agy"))
-    if not exe or pty is None:
-        return []
+def fetch(now: datetime) -> Snapshot:
+    binary = find_agy()
+    env = dict(os.environ)
+    env.setdefault("SSH_CONNECTION", "1")
+    env["BROWSER"] = "true"
     try:
-        master, slave = pty.openpty()
-        # A terminal of no size draws nothing: the TUI needs a window.
-        fcntl.ioctl(slave, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", 60, 120, 0, 0))
-    except OSError:
-        return []
+        res = subprocess.run(
+            [binary, "usage", "--json"],
+            capture_output=True, text=True, env=env, timeout=TIMEOUT, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError("agy usage timed out") from exc
+    except OSError as exc:
+        raise ProviderError(f"could not run agy: {type(exc).__name__}") from None
+
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    if "Please sign in" in combined:
+        raise ProviderError("agy is not signed in")
+    if res.returncode != 0:
+        raise ProviderError(f"agy usage exited {res.returncode}")
+
     try:
-        proc = subprocess.Popen(
-            [exe], stdin=slave, stdout=slave, stderr=slave, close_fds=True,
-            cwd=cwd or os.environ.get("TMPDIR") or "/tmp",
-            env={**os.environ, "NO_COLOR": "1"}, start_new_session=True)
-    except OSError:
-        os.close(master)
-        os.close(slave)
-        return []
-    os.close(slave)
-    sent, buffer = 0.0, bytearray()
-    started = time.monotonic()
-    try:
-        while time.monotonic() - started < timeout:
-            try:
-                readable, _, _ = select.select([master], [], [], 0.25)
-            except OSError:
-                break
-            if readable:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if len(buffer) < 262144:
-                    buffer.extend(chunk[:262144 - len(buffer)])
-            # The prompt is drawn once the account line lands; the elapsed
-            # check covers a build whose banner never says so.
-            if not sent and (b"for shortcuts" in buffer
-                             or time.monotonic() - started >= 10.0):
-                try:
-                    os.write(master, b"/usage")
-                    sent = time.monotonic()
-                except OSError:
-                    break
-            # The command palette needs the keystrokes and the Return apart.
-            elif sent and sent > 0 and time.monotonic() - sent >= 1.5:
-                try:
-                    os.write(master, b"\r")
-                except OSError:
-                    break
-                sent = -1.0
-            if sent < 0 and _PAINTED in buffer:
-                windows = paired(parse_screen(buffer))
-                if windows:
-                    return windows
-            if proc.poll() is not None:
-                break
-        return paired(parse_screen(buffer))
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        os.close(master)
+        payload = json.loads(res.stdout)
+    except ValueError as exc:
+        raise ProviderError("agy usage returned non-JSON output") from exc
+    return parse(payload, now)
 
 
-@soft("antigravity")
-def antigravity(config: dict | None = None, *, screen=None):
-    """Every group window the plan reports; the tightest live one is the
-    scalar. ``config.cwd`` picks the directory the CLI starts in."""
-    cwd = str((config or {}).get("cwd") or "") or None
-    key = cwd or ""
-    measured_at = now()
-    last = _SCREEN_LAST.get(key)
-    if screen is not None:
-        windows = screen()
-    elif last and time.monotonic() - last[0] < SCREEN_EVERY_S:
-        windows, measured_at = last[1], last[2]
-    else:
-        windows = read_screen(cwd=cwd)
-        if windows:
-            _SCREEN_LAST[key] = (time.monotonic(), windows, measured_at)
+def parse(payload: dict, now: datetime) -> Snapshot:
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        raise shape_error(payload)
+    data = (payload.get("command") or {}).get("data") or {}
+    groups = data.get("groups")
+    if not isinstance(groups, list) or not groups:
+        raise shape_error(payload)
+
+    windows = []
+    for group in groups:
+        gname = (group.get("name") or "").strip()
+        for bucket in group.get("buckets") or []:
+            rem = bucket.get("remaining_fraction")
+            if type(rem) not in (int, float) or not 0 <= rem <= 1:
+                raise shape_error(bucket)
+            used = (1.0 - rem) * 100.0
+            span = text(bucket.get("window") or "window")
+            bid = text(bucket.get("id") or f"{gname}_{span}")
+            bname = (bucket.get("name") or bucket.get("window") or bid).replace(" Remaining", "")
+            label = text(f"{gname} {bname}".strip())
+            win_kind = "session" if span == "5h" else "weekly" if span == "weekly" else "model"
+            reset_raw = bucket.get("reset_time")
+            resets_at = iso(parse_iso(reset_raw)) if reset_raw else None
+            quota_group = QUOTA_GROUPS.get(bid)
+            windows.append(Window(bid, label, win_kind, round(used, 2), resets_at, group=quota_group))
+
     if not windows:
-        return unknown("antigravity",
-                       "agy /usage gave no quota rows — is `agy` installed "
-                       "and logged in?")
-    return from_windows("antigravity", windows, as_of=measured_at,
-                        raw=scrub({"source": "agy /usage"}))
+        raise shape_error(payload)
+    credits = _parse_credits(data)
+    if not credits:
+        grant = state.load_grants().get(source)
+        if grant is not None:
+            try:
+                amount, _, exp = active_grant(source, grant, now)
+            except ProviderError as err:
+                # The manual balance is independent of the observed quota windows.
+                credits.append(Credit("ai_credits", "AI credits", None, detail=str(err)))
+            else:
+                note = f"manual grant · {grant['note']}" if grant.get("note") else "manual grant"
+                credits.append(Credit("ai_credits", "AI credits", amount,
+                                      unit=grant.get("unit", "credits"), expires_at=exp, detail=note))
+    return Snapshot(source, "ok", iso(now), origin="agy usage --json", windows=windows, credits=credits)
+
+
+def _parse_credits(data: dict) -> list[Credit]:
+    """Parse AI credits if `agy usage --json` exposes them in future releases."""
+    out = []
+    for key in ("credits", "ai_credits", "g1_credits"):
+        block = data.get(key)
+        if block is None:
+            continue
+        if type(block) in (int, float):
+            out.append(Credit("ai_credits", "AI credits", number(block), unit="credits"))
+        elif isinstance(block, dict):
+            val = block.get("remaining", block.get("balance", block.get("available")))
+            bal = number(val) if type(val) in (int, float) else None
+            exp_raw = block.get("expires_at") or block.get("reset_time")
+            exp = iso(parse_iso(exp_raw)) if exp_raw else None
+            detail = None if bal is not None else f"unparsed keys: {shape_keys(block)}"
+            out.append(Credit("ai_credits", "AI credits", bal, unit=text(block.get("unit") or "credits"),
+                              expires_at=exp, detail=detail))
+        else:
+            out.append(Credit("ai_credits", "AI credits", None, detail="unparsed credits"))
+    return out

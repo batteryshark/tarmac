@@ -1,2 +1,1 @@
-"""tarmac: a local LLM provider runway service."""
-__version__ = "0.1.0"
+"""Tarmac: read-only usage and runway tracker for Claude, Codex and Antigravity."""

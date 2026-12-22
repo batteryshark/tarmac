@@ -1,302 +1,229 @@
-"""Codex: the app server's live rate limits, with the session files as a
-fallback recording.
+"""Codex / ChatGPT usage.
 
-The session files are a RECORD, not a reading: the newest one is as old as
-the last time Codex happened to write a token_count event. That was 23 hours
-stale and showed 100% headroom while the account was actually at 11%. An
-explicit reading over the stdio app server is the only way to know.
+Fresh telemetry written by the local `codex` CLI wins, because reading it costs
+nothing. Otherwise the ChatGPT usage endpoint is read with the existing sign-in;
+only that endpoint reports banked resets.
 """
 import json
-import math
 import os
-import selectors
-import subprocess
-import time
+import re
+import stat
+import sys
+from datetime import date, datetime, timedelta
+from io import BytesIO
+from itertools import islice
 from pathlib import Path
 
-from tarmac.model import (Reading, credit_summary, from_windows, iso,
-                          make_window, now, scrub, soft, unknown,
-                          window_label)
-from tarmac.providers.creds import which
+from ..models import Credit, ProviderError, Snapshot, Window, from_epoch, iso, parse_iso, utcnow
+from ._io import MALFORMED_DATA, get_json, number, percent, read_json_file, shape_error, text
 
-CODEX_SESSIONS = Path("~/.codex/sessions")
-CODEX_SCAN_FILES = 5  # a just-started session has no token_count event yet
-
-# Login-state probe, keyed by CODEX_HOME ("" = the default account).
-CODEX_AUTH_EVERY_S = 300.0
-_AUTH_LAST: dict[str, tuple[float, dict]] = {}
+source = "codex"
+CODEX_HOME = Path.home() / ".codex"
+URL = "https://chatgpt.com/backend-api/wham/usage"
+TELEMETRY_MAX_AGE = timedelta(minutes=10)
+ROLLOUT_TAIL_BYTES = 1024 * 1024
+KNOWN_WINDOWS = {18000: ("five_hour", "5-hour session", "session"), 604800: ("weekly", "Weekly", "weekly")}
 
 
-def _codex_env(codex_home: str | None) -> dict:
-    env = dict(os.environ)
-    if codex_home:
-        env["CODEX_HOME"] = str(Path(codex_home).expanduser())
-    else:
-        env.pop("CODEX_HOME", None)
-    return env
+class NamedAccount:
+    def __init__(self, name: str):
+        self.source = f"codex:{name}"
+        self.home = Path.home() / f".codex-{name}"
 
-
-def auth_status(codex_home: str | None = None, runner=subprocess.run) -> dict:
-    """``{"logged_in": bool|None, "checked_at": iso, "reason": str|None}``
-    from ``codex login status``. Logged-out is affirmed ONLY on a non-zero
-    exit whose output says "not logged in"; anything else (CLI missing,
-    unexpected words) is None — a probe failure is never a logout."""
-    exe = which("codex")
-    checked_at = now()
-    if not exe:
-        return {"logged_in": None, "checked_at": checked_at,
-                "reason": "codex is not installed"}
-    try:
-        result = runner([exe, "login", "status"], env=_codex_env(codex_home),
-                        capture_output=True, text=True, encoding="utf-8",
-                        errors="replace", timeout=15)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"logged_in": None, "checked_at": checked_at,
-                "reason": f"auth probe unavailable: {exc}"}
-    text = f"{result.stdout}\n{result.stderr}".lower()
-    if result.returncode == 0:
-        return {"logged_in": True, "checked_at": checked_at, "reason": None}
-    if "not logged in" in text:
-        return {"logged_in": False, "checked_at": checked_at, "reason": None}
-    return {"logged_in": None, "checked_at": checked_at,
-            "reason": f"auth probe exited {result.returncode}"}
-
-
-def cached_auth_status(codex_home: str | None = None) -> dict:
-    key = str(codex_home or "")
-    last = _AUTH_LAST.get(key)
-    if last and time.monotonic() - last[0] < CODEX_AUTH_EVERY_S:
-        return last[1]
-    status = auth_status(codex_home)
-    _AUTH_LAST[key] = (time.monotonic(), status)
-    return status
-
-
-@soft("codex")
-def parse_codex(lines) -> Reading:
-    """Last ``token_count`` event of a rollout JSONL: rate_limits from the
-    live response headers. ``primary`` and ``secondary`` are both reported
-    when present; each is named by its ``window_minutes``.
-
-    ponytail: codex-cli owns ~/.codex/sessions and may change this format
-    without notice — shape drift degrades to unknown."""
-    last = None
-    for line in lines:
-        if '"token_count"' not in line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        payload = event.get("payload") or {}
-        if payload.get("type") == "token_count" and payload.get("rate_limits"):
-            last = event
-    if last is None:
-        return unknown("codex", "no token_count event with rate_limits")
-
-    limits = last["payload"]["rate_limits"]
-    as_of = iso(last.get("timestamp"))
-    windows = []
-    for slot in ("primary", "secondary"):
-        w = limits.get(slot)
-        if not isinstance(w, dict) or not isinstance(
-                w.get("used_percent"), (int, float)):
-            continue
-        windows.append(make_window(window_label(w.get("window_minutes")),
-                                   100 - float(w["used_percent"]),
-                                   iso(w.get("resets_at"))))
-    if not windows:
-        return unknown("codex", "rate_limits has no window with used_percent")
-    return from_windows("codex", windows, as_of=as_of, raw=scrub({
-        "plan_type": limits.get("plan_type"),
-        "rate_limit_reached_type": limits.get("rate_limit_reached_type"),
-        "workspace_credits": _workspace_credits(limits.get("credits")),
-        "acquisition": "session-record",
-    }))
-
-
-def _reset_credits(result: dict) -> dict | None:
-    """Earned resets only. The authoritative count may exceed detail rows."""
-    block = result.get("rateLimitResetCredits")
-    if not isinstance(block, dict):
-        return None
-    entries = block.get("credits")
-    live = [c for c in entries if isinstance(c, dict)
-            and str(c.get("status", "")).lower() == "available"] \
-        if isinstance(entries, list) else []
-    count = block.get("availableCount")
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        if not isinstance(entries, list):
-            return None
-        count = len(live)  # legacy servers with no authoritative count
-    text = f"{count} banked reset" + ("" if count == 1 else "s")
-    # Only a complete list can establish the earliest expiry.
-    expiries = sorted(c["expiresAt"] for c in live
-                      if isinstance(c.get("expiresAt"), (int, float))
-                      and not isinstance(c["expiresAt"], bool)
-                      and math.isfinite(c["expiresAt"]))
-    soonest = iso(expiries[0]) if count == len(live) == len(expiries) and count else None
-    return credit_summary(text + (f" · soonest expires {soonest[:10]}" if soonest else ""),
-                          count, soonest)
-
-
-def _workspace_credits(credits) -> dict | None:
-    """Workspace balances never imply earned resets or purchase permission."""
-    if not isinstance(credits, dict):
-        return None
-    try:
-        balance = float(credits.get("balance"))
-        if not math.isfinite(balance) or balance < 0:
-            balance = None
-    except (TypeError, ValueError):
-        balance = None
-    return {"balance": balance, "unlimited": credits.get("unlimited") is True,
-            "has_credits": credits.get("hasCredits", credits.get("has_credits")) is True}
-
-
-def parse_codex_live(result: dict) -> Reading:
-    """Preserve each metered bucket. Names alone do not establish model coverage."""
-    legacy = result.get("rateLimits")
-    buckets = result.get("rateLimitsByLimitId")
-    buckets = dict(buckets) if isinstance(buckets, dict) else {}
-    if isinstance(legacy, dict):
-        legacy_id = legacy.get("limitId")
-        if legacy_id:
-            buckets.setdefault(legacy_id, legacy)
-        elif not buckets:
-            buckets["legacy"] = legacy
-    windows = []
-    for bucket_id, limits in buckets.items():
-        if not isinstance(limits, dict):
-            continue
-        for slot in ("primary", "secondary"):
-            w = limits.get(slot)
-            if w is None:  # absent is not an unlimited window
-                continue
-            w = w if isinstance(w, dict) else {}
-            used = w.get("usedPercent")
-            valid = isinstance(used, (int, float)) and not isinstance(used, bool) \
-                and math.isfinite(used) and 0 <= used <= 100
+    def fetch(self, now: datetime) -> Snapshot:
+        # Check at refresh, not registration: a missing home may come back, or
+        # a directory may have been replaced while the server was running.
+        if not self.home.is_dir():
+            raise ProviderError("named Codex home unavailable; check TARMAC_CODEX_ACCOUNT")
+        for part in (".", "sessions", "auth.json"):
+            path = self.home / part
+            if path.is_symlink():
+                raise ProviderError("named Codex home, sessions and sign-in must not be symlinks")
             try:
-                reset = iso(w.get("resetsAt"))
-            except (ValueError, TypeError, OverflowError, OSError):
-                reset, valid = None, False
-            label = window_label(w.get("windowDurationMins"))
-            window = make_window(label, 100 - used if valid else None, reset)
-            window.update(id=f"{bucket_id}:{slot}", bucket_id=str(bucket_id),
-                          duration_minutes=w.get("windowDurationMins"),
-                          reset_precision_seconds=1)
-            if not valid:
-                window.update(stale=True, stale_reason="invalid quota window")
-            windows.append(window)
-    if not windows or all(w["remaining"] is None for w in windows):
-        return unknown("codex", "no usable window in rate limits")
-    reading = from_windows("codex", windows, as_of=now(), raw={
-        "acquisition": "app-server", "credits": _reset_credits(result),
-        "workspace_credits": _workspace_credits((legacy or {}).get("credits")),
+                if path.samefile(CODEX_HOME / part):
+                    raise ProviderError("use a separate Codex home, sessions and sign-in")
+            except FileNotFoundError:
+                pass  # Missing inputs aren't aliases; telemetry and auth are alternatives.
+        return _fetch(self.home, self.source, now)
+
+
+def extra_account() -> NamedAccount | None:
+    name = os.environ.get("TARMAC_CODEX_ACCOUNT")
+    if not name:
+        return None
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,15}", name):
+        print("Ignoring invalid TARMAC_CODEX_ACCOUNT; use a short name like work.", file=sys.stderr)
+        return None
+    return NamedAccount(name)
+
+
+def fetch(now: datetime) -> Snapshot:
+    return _fetch(CODEX_HOME, source, now)
+
+
+def _fetch(home: Path, key: str, now: datetime) -> Snapshot:
+    try:
+        local = read_telemetry(home / "sessions", isolated=key != source, now=now)
+        if local:
+            observed_at, rate_limits = local
+            return parse_telemetry(rate_limits, observed_at, key)
+    except (OSError, ProviderError, *MALFORMED_DATA):
+        # Local telemetry is optional. A partial session must not block the endpoint.
+        pass
+    auth = home / "auth.json"
+    if key != source and not auth.is_file():
+        raise ProviderError("no Codex sign-in found")
+    tokens = read_json_file(auth).get("tokens")
+    if not isinstance(tokens, dict) or not tokens.get("access_token"):
+        raise ProviderError("no Codex sign-in found")
+    payload = get_json(URL, {
+        "Authorization": f"Bearer {text(tokens['access_token'])}",
+        "ChatGPT-Account-Id": text(tokens.get("account_id", "")),
+        "User-Agent": "codex-cli",
     })
-    return reading
+    return parse_usage(payload, now, key)
 
 
-def read_app_server(timeout: float = 20.0,
-                    codex_home: str | None = None) -> dict:
-    """Ask codex-cli for the account's limits over its stdio app server."""
-    exe = which("codex")
-    if not exe:
-        raise RuntimeError("codex is not installed")
-    proc = subprocess.Popen([exe, "app-server", "--stdio"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, bufsize=1,
-                            env=_codex_env(codex_home))
-    sel = None
+def _session_days(sessions: Path, today: date):
+    """Newest first, without descending through links or assuming consecutive days."""
+    def directories(parent: Path, digits: int):
+        for path in sorted(parent.glob("[0-9]" * digits), reverse=True):
+            if not path.is_symlink() and path.is_dir():
+                yield path
+
+    for year in directories(sessions, 4):
+        for month in directories(year, 2):
+            for day in directories(month, 2):
+                try:
+                    started = date(int(year.name), int(month.name), int(day.name))
+                except ValueError:
+                    continue
+                if started <= today:
+                    yield day
+
+
+def _rollout_tail(path: Path) -> bytes:
+    """Read at most one MiB of complete rows per rollout, not its whole history."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        for message in ({"id": 1, "method": "initialize", "params": {
-                            "clientInfo": {"name": "tarmac", "version": "1"},
-                            "capabilities": {"experimentalApi": True}}},
-                        {"method": "initialized"},
-                        {"id": 2, "method": "account/rateLimits/read"}):
-            proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-        proc.stdin.flush()
-        sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not sel.select(max(0.0, deadline - time.monotonic())):
-                break
-            line = proc.stdout.readline()
-            if not line:
-                break
-            try:
-                message = json.loads(line)
-            except ValueError:
-                continue
-            if message.get("id") != 2:
-                continue
-            if isinstance(message.get("error"), dict):
-                raise RuntimeError("codex refused the quota request")
-            if isinstance(message.get("result"), dict):
-                return message["result"]
-            raise RuntimeError("codex returned an unexpected response")
-        raise RuntimeError("codex quota request timed out")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return b""
+        # Include the preceding byte so a row exactly on the boundary survives.
+        size = min(info.st_size, ROLLOUT_TAIL_BYTES + 1)
+        tail = os.pread(fd, size, info.st_size - size)
+        if info.st_size > ROLLOUT_TAIL_BYTES:
+            return tail.partition(b"\n")[2]
+        return tail
     finally:
-        if sel is not None:
-            sel.close()
-        for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
-                stream.close()
-        if proc.poll() is None:
-            proc.terminate()
+        os.close(fd)
+
+
+def read_telemetry(
+    sessions: Path, *, isolated: bool = False, now: datetime | None = None
+) -> tuple[datetime, dict] | None:
+    """Choose by event time: unrelated appends change mtime, even on old runs."""
+    if sessions.is_symlink() or (isolated and sessions.parent.is_symlink()):
+        return None
+    now = now or utcnow()
+    oldest = now - TELEMETRY_MAX_AGE
+    latest = None
+    days = islice(_session_days(sessions, now.date()), 2)
+    files = (path for day in days for path in sorted(day.glob("*.jsonl")))
+    for path in files:
+        try:
+            tail = _rollout_tail(path)
+        except OSError:
+            continue  # A vanished or linked file must not hide other rollouts.
+        for line in BytesIO(tail):
+            if b'"rate_limits"' not in line:
+                continue
             try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                row = json.loads(line)
+                observed = parse_iso(row["timestamp"])
+                if not oldest <= observed <= now or (latest and observed < latest[0]):
+                    continue
+                payload = row["payload"]
+                if row.get("type", "event_msg") != "event_msg":
+                    continue
+                if payload.get("type", "token_count") != "token_count":
+                    continue
+                limits = payload["rate_limits"]
+                parse_telemetry(limits, observed)  # Validate before displacing a usable reading.
+                latest = observed, limits
+            except (OSError, ProviderError, *MALFORMED_DATA):
+                continue  # Bad reading or a partial append.
+    return latest
 
 
-@soft("codex")
-def codex(config: dict | None = None, *, sessions_dir: Path | str = CODEX_SESSIONS,
-          reader=None, auth=None) -> Reading:
-    """Ask the app server; fall back to the session files it used to scrape.
-    The fallback is not equivalent and says so — it is a recording, and its
-    age rides on the entry — but a machine without codex-cli on PATH should
-    still see whatever was last written rather than nothing.
+def parse_telemetry(rate_limits: dict, observed_at: datetime, key: str = source) -> Snapshot:
+    windows = []
+    for block in (rate_limits.get("primary"), rate_limits.get("secondary")):
+        if block is None:
+            continue
+        minutes = block["window_minutes"]
+        if type(minutes) is not int:
+            raise shape_error(block)
+        windows.append(_window(minutes * 60, block["used_percent"], block.get("resets_at")))
+    credits = _credits(rate_limits.get("credits"))
+    if not windows and not _has_balance(credits):
+        raise shape_error(rate_limits)
+    return Snapshot(key, "ok", iso(observed_at), origin="codex session telemetry",
+                    plan=_plan(rate_limits), windows=windows, credits=credits)
 
-    ``config.codex_home`` selects the account: probe, app server, and the
-    session fallback all run against that CODEX_HOME."""
-    codex_home = str((config or {}).get("codex_home") or "") or None
-    status = (auth or cached_auth_status)(codex_home) if auth is None \
-        else auth()
-    if status.get("logged_in") is False:
-        where = f" (CODEX_HOME={codex_home})" if codex_home else ""
-        return Reading("codex", needs_login=True,
-                       reason=f"not logged in{where} — run tarmac login")
-    if codex_home and sessions_dir == CODEX_SESSIONS:
-        sessions_dir = Path(codex_home).expanduser() / "sessions"
+
+def parse_usage(payload: dict, now: datetime, key: str = source) -> Snapshot:
+    rate_limit = payload.get("rate_limit")
+    if rate_limit is not None and not isinstance(rate_limit, dict):
+        raise shape_error(payload)
+    windows = _usage_windows(rate_limit or {}, "")
+    for extra in payload.get("additional_rate_limits") or []:
+        windows += _usage_windows(extra.get("rate_limit") or {}, text(extra.get("limit_name") or "extra"))
+    banked = (payload.get("rate_limit_reset_credits") or {}).get("available_count")
+    if banked is not None and (type(banked) is not int or banked < 0):
+        raise shape_error(payload)
+    credits = _credits(payload.get("credits"))
+    if not windows and banked is None and not _has_balance(credits):
+        raise shape_error(payload)
+    return Snapshot(key, "ok", iso(now), origin="chatgpt usage endpoint",
+                    plan=_plan(payload), windows=windows,
+                    credits=credits, banked_resets=banked)
+
+
+def _plan(payload: dict) -> str | None:
+    return text(payload["plan_type"]) if payload.get("plan_type") is not None else None
+
+
+def _usage_windows(rate_limit: dict, bucket: str) -> list[Window]:
+    windows = []
+    for block in (rate_limit.get("primary_window"), rate_limit.get("secondary_window")):
+        if block:
+            window = _window(block["limit_window_seconds"], block["used_percent"], block.get("reset_at"))
+            if bucket:
+                window = Window(f"{bucket}_{window.id}", f"{bucket} {window.label}", "model",
+                                window.used_pct, window.resets_at)
+            windows.append(window)
+    return windows
+
+
+def _window(seconds: int, used: float, reset_epoch: float | None) -> Window:
+    if type(seconds) is not int or seconds <= 0:
+        raise ProviderError("unexpected shape: invalid window duration")
+    hours = seconds // 3600
+    key, label, kind = KNOWN_WINDOWS.get(seconds, (f"window_{hours}h", f"{hours}-hour window", "model"))
+    return Window(key, label, kind, percent(used), from_epoch(number(reset_epoch)) if reset_epoch else None)
+
+
+def _has_balance(credits: list[Credit]) -> bool:
+    return any(c.balance is not None for c in credits)
+
+
+def _credits(block: dict | None) -> list[Credit]:
+    """Purchased credits: kept apart from subscription headroom."""
+    if not block or not block.get("has_credits") or block.get("unlimited"):
+        return []
     try:
-        result = reader() if reader is not None \
-            else read_app_server(codex_home=codex_home)
-        live = parse_codex_live(result)
-        if live.known:
-            return live
-        why = live.reason or "app server gave no reading"
-    except Exception as exc:
-        why = str(exc)
-    fallback = _from_sessions(sessions_dir)
-    if fallback.known:
-        fallback.reason = "historical session record; live quota read failed"
-        return fallback
-    return unknown("codex", f"{why}; and no usable session snapshot")
-
-
-def _from_sessions(sessions_dir: Path | str = CODEX_SESSIONS) -> Reading:
-    d = Path(sessions_dir).expanduser()
-    files = sorted(d.glob("**/rollout-*.jsonl"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
-    if not files:
-        return unknown("codex", f"no rollout-*.jsonl under {d}")
-    result = unknown("codex", "no token_count event with rate_limits")
-    for path in files[:CODEX_SCAN_FILES]:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            result = parse_codex(fh)
-        if result.known:
-            return result
-    return result  # newest files carried no usable snapshot; last reason wins
+        balance = number(block["balance"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return [Credit("credits", "Credits", None, detail="balance not numeric")]
+    return [Credit("credits", "Credits", balance)]
